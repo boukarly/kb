@@ -8,11 +8,7 @@ coverage/
 !.env.example
 
 
-# InsForge CLI local state / credentials
-.insforge/
-
-# InsForge & AI agent skills
-.insforge
+# AI agent skills / local tooling
 .agent
 .agents
 .augment

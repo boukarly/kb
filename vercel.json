@@ -5,24 +5,11 @@
   "outputDirectory": "dist",
   "installCommand": "npm install",
   "functions": {
-    "api/mcp.ts": {
-      "maxDuration": 60
-    },
-    "api/oauth-protected-resource.ts": {
-      "maxDuration": 10
-    }
+    "api/mcp.ts": { "maxDuration": 60 },
+    "api/documents.ts": { "maxDuration": 60, "memory": 1024 }
   },
   "routes": [
-    {
-      "src": "/.well-known/oauth-protected-resource",
-      "dest": "/api/oauth-protected-resource"
-    },
-    {
-      "handle": "filesystem"
-    },
-    {
-      "src": "/.*",
-      "dest": "/index.html"
-    }
+    { "handle": "filesystem" },
+    { "src": "/.*", "dest": "/index.html" }
   ]
 }
