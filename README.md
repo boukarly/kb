@@ -47,6 +47,8 @@ Après 10 échecs de connexion, le compte est verrouillé 15 minutes (la command
 
 ## Serveur MCP
 
+**Le plus simple** : connecté au site, le bandeau « Endpoint MCP » a un bouton **Copier** qui donne le lien complet, clé incluse (la clé n'est pas affichée à l'écran). Ne pas le partager.
+
 URL : `https://<votre-domaine>/api/mcp`. L'accès exige la clé `MCP_STATIC_API_KEY`, soit en
 en-tête `Authorization: Bearer <clé>`, soit dans l'URL : `https://<votre-domaine>/api/mcp?key=<clé>`
 (pour les connecteurs qui n'acceptent pas d'en-tête personnalisé).

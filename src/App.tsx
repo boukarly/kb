@@ -18,7 +18,7 @@ import {
   AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
-import { auth, documents as documentsApi } from './lib/api';
+import { auth, documents as documentsApi, mcp } from './lib/api';
 import type { AuthUser, DashboardStats, KnowledgeDocument } from './types';
 
 type Screen = 'login' | 'signup';
@@ -291,7 +291,10 @@ function Dashboard({ user, onLogout }: DashboardProps) {
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [dragover, setDragover] = useState(false);
 
-  const mcpUrl = `${window.location.origin}/api/mcp`;
+  // Lien complet (avec clé) fourni par le serveur ; l'affichage reste masqué.
+  const [mcpLink, setMcpLink] = useState<string | null>(null);
+  const [mcpState, setMcpState] = useState<'loading' | 'ready' | 'missing'>('loading');
+  const mcpDisplay = `${window.location.origin}/api/mcp?key=••••••••••••`;
 
   const stats = useMemo<DashboardStats>(
     () => ({
@@ -316,6 +319,13 @@ function Dashboard({ user, onLogout }: DashboardProps) {
 
   useEffect(() => {
     void load();
+    mcp
+      .link()
+      .then((link) => {
+        setMcpLink(link);
+        setMcpState(link ? 'ready' : 'missing');
+      })
+      .catch(() => setMcpState('missing'));
   }, []);
 
   async function load() {
@@ -331,7 +341,8 @@ function Dashboard({ user, onLogout }: DashboardProps) {
 
   async function copyMcpUrl() {
     try {
-      await navigator.clipboard.writeText(mcpUrl);
+      if (!mcpLink) return;
+      await navigator.clipboard.writeText(mcpLink);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -489,7 +500,7 @@ function Dashboard({ user, onLogout }: DashboardProps) {
                   <div className="mcp-card-title">Endpoint MCP</div>
                 </div>
                 <div className="mcp-card-desc">
-                  Connectez votre bibliothèque à ChatGPT, Claude ou tout client MCP. Ajoutez votre clé : en-tête Bearer ou ?key=… dans l’URL.
+                  Connectez votre bibliothèque à ChatGPT, Claude ou tout client MCP. « Copier » donne le lien complet, clé incluse : ne le partagez pas.
                 </div>
               </div>
               <div className="mcp-badge">
@@ -498,10 +509,15 @@ function Dashboard({ user, onLogout }: DashboardProps) {
               </div>
             </div>
             <div className="mcp-url-row">
-              <div className="mcp-url-text">{mcpUrl}</div>
+              <div className="mcp-url-text">
+                {mcpState === 'missing'
+                  ? 'Clé MCP non configurée sur cet environnement'
+                  : mcpDisplay}
+              </div>
               <button
                 type="button"
                 className={`mcp-copy-btn${copied ? ' copied' : ''}`}
+                disabled={mcpState !== 'ready'}
                 onClick={() => void copyMcpUrl()}
               >
                 {copied

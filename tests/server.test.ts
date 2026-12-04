@@ -15,6 +15,7 @@ const { getSessionUser, MAX_FAILED_ATTEMPTS } = await import('../api/_lib/auth.j
 const authRoute = await import('../api/auth/[...auth].js');
 const register = await import('../api/register.js');
 const documentsRoute = await import('../api/documents.js');
+const mcpLinkRoute = await import('../api/mcp-link.js');
 
 const BASE = 'https://kb.test';
 const PASSWORD = 'correct horse battery';
@@ -219,6 +220,33 @@ describe('connexion Auth.js', () => {
     );
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { documents: [] });
+  });
+});
+
+describe('lien MCP', () => {
+  it('est réservé au propriétaire connecté', async () => {
+    process.env.MCP_STATIC_API_KEY = 'cle-de-test+secrete/1';
+    assert.equal((await mcpLinkRoute.GET(new Request(`${BASE}/api/mcp-link`))).status, 401);
+  });
+
+  it('donne le lien complet avec la clé encodée', async () => {
+    const { jar } = await login('owner@example.com', PASSWORD);
+    const response = await mcpLinkRoute.GET(
+      new Request(`${BASE}/api/mcp-link`, { headers: { cookie: cookieHeader(jar) } }),
+    );
+    assert.equal(response.status, 200);
+    const { url } = (await response.json()) as { url: string };
+    assert.equal(url, `${BASE}/api/mcp?key=cle-de-test%2Bsecrete%2F1`);
+    assert.equal(new URL(url).searchParams.get('key'), 'cle-de-test+secrete/1');
+  });
+
+  it('répond 404 si la clé n’est pas configurée', async () => {
+    delete process.env.MCP_STATIC_API_KEY;
+    const { jar } = await login('owner@example.com', PASSWORD);
+    const response = await mcpLinkRoute.GET(
+      new Request(`${BASE}/api/mcp-link`, { headers: { cookie: cookieHeader(jar) } }),
+    );
+    assert.equal(response.status, 404);
   });
 });
 
