@@ -1,80 +1,30 @@
 import { timingSafeEqual } from 'node:crypto';
 
-import { createAdminClient } from '@insforge/sdk';
 import type { AuthInfo } from '@modelcontextprotocol/server';
 import { createMcpHandler, withMcpAuth } from 'mcp-handler';
 import { z } from 'zod';
 
-type AdminClient = ReturnType<typeof createAdminClient>;
+import { audit } from './_lib/documents.js';
+import {
+  getChunk,
+  getDocumentChunks,
+  getLibraryDocument,
+  getOwnerId,
+  listLibraryDocuments,
+  searchChunks,
+} from './_lib/library.js';
 
-type ServiceContext = {
-  client: AdminClient;
-  ownerId: string;
-};
+const DOCUMENT_STATUSES = ['uploaded', 'extracting', 'chunking', 'ready', 'failed'] as const;
 
-const DOCUMENT_STATUSES = [
-  'uploading',
-  'uploaded',
-  'queued',
-  'extracting',
-  'chunking',
-  'indexing',
-  'ready',
-  'failed',
-  'deleting',
-  'deleted',
-] as const;
-
-const baseUrl = (
-  process.env.INSFORGE_BASE_URL ||
-  process.env.VITE_INSFORGE_BASE_URL ||
-  ''
-).replace(/\/+$/, '');
-const adminKey = process.env.INSFORGE_ADMIN_KEY || '';
-const ownerId = process.env.MCP_OWNER_ID || '';
-
-const oauthIssuer = (process.env.MCP_OAUTH_ISSUER || '').replace(/\/+$/, '');
-const oauthUserInfoUrl = process.env.MCP_OAUTH_USERINFO_URL || '';
-const allowedEmail = (process.env.MCP_ALLOWED_EMAIL || '')
-  .trim()
-  .toLowerCase();
 const appUrl = (process.env.APP_URL || '').replace(/\/+$/, '');
-// Optional local/debug fallback. Standard ChatGPT/Claude connectors should use OAuth.
-const configuredStaticApiKey = process.env.MCP_STATIC_API_KEY || '';
-
-let serviceContext: ServiceContext | null = null;
-
-function requireServerConfiguration() {
-  const missing: string[] = [];
-  if (!baseUrl) missing.push('INSFORGE_BASE_URL');
-  if (!adminKey) missing.push('INSFORGE_ADMIN_KEY');
-  if (!ownerId) missing.push('MCP_OWNER_ID');
-
-  // Le fallback par clé statique est réservé au debug. En production OAuth,
-  // ces trois valeurs doivent être configurées explicitement.
-  if (!configuredStaticApiKey) {
-    if (!oauthIssuer) missing.push('MCP_OAUTH_ISSUER');
-    if (!oauthUserInfoUrl) missing.push('MCP_OAUTH_USERINFO_URL');
-    if (!allowedEmail) missing.push('MCP_ALLOWED_EMAIL');
-  }
-
-  if (missing.length) {
-    throw new Error(`Configuration MCP manquante : ${missing.join(', ')}`);
-  }
-
-  if (!z.string().uuid().safeParse(ownerId).success) {
-    throw new Error('MCP_OWNER_ID doit être un UUID valide.');
-  }
-}
+const staticApiKey = process.env.MCP_STATIC_API_KEY || '';
+// Accès sans clé : à n'activer que volontairement (MCP_ALLOW_ANONYMOUS=true).
+const allowAnonymous = process.env.MCP_ALLOW_ANONYMOUS === 'true';
 
 function secureEquals(left: string, right: string) {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-
-  return (
-    leftBuffer.length === rightBuffer.length &&
-    timingSafeEqual(leftBuffer, rightBuffer)
-  );
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function crop(value: unknown, maximum = 4_000) {
@@ -84,77 +34,20 @@ function crop(value: unknown, maximum = 4_000) {
 }
 
 function jsonResult(value: unknown) {
-  return {
-    content: [
-      {
-        type: 'text' as const,
-        text: JSON.stringify(value, null, 2),
-      },
-    ],
-  };
+  return { content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }] };
 }
 
 function errorResult(error: unknown) {
   const message = error instanceof Error ? error.message : 'Erreur inattendue.';
-  return {
-    isError: true,
-    content: [{ type: 'text' as const, text: message }],
-  };
+  return { isError: true, content: [{ type: 'text' as const, text: message }] };
 }
 
-function getServiceContext(): ServiceContext {
-  requireServerConfiguration();
-
-  if (!serviceContext) {
-    serviceContext = {
-      client: createAdminClient({ baseUrl, apiKey: adminKey }),
-      ownerId,
-    };
+async function requireOwner() {
+  const ownerId = await getOwnerId();
+  if (!ownerId) {
+    throw new Error('Bibliothèque non initialisée : créez d’abord le compte sur le site.');
   }
-
-  return serviceContext;
-}
-
-async function audit(
-  context: ServiceContext,
-  action: string,
-  details: Record<string, unknown>,
-  resourceId?: string,
-) {
-  try {
-    await context.client.database.from('audit_logs').insert({
-      actor_id: context.ownerId,
-      action,
-      resource_type: 'mcp',
-      resource_id: resourceId || null,
-      details,
-    });
-  } catch {
-    // L'audit ne doit jamais empêcher une lecture documentaire.
-  }
-}
-
-async function getDocumentMap(
-  context: ServiceContext,
-  documentIds: string[],
-) {
-  const uniqueIds = [...new Set(documentIds)].filter(Boolean);
-  const map = new Map<string, any>();
-
-  if (!uniqueIds.length) return map;
-
-  const { data, error } = await context.client.database
-    .from('documents')
-    .select('id,title,original_filename,extension,status')
-    .in('id', uniqueIds)
-    .is('deleted_at', null);
-
-  if (error) {
-    throw new Error(error.message || 'Sources documentaires inaccessibles.');
-  }
-
-  for (const document of data || []) map.set(document.id, document);
-  return map;
+  return ownerId;
 }
 
 const handler = createMcpHandler(
@@ -172,47 +65,19 @@ const handler = createMcpHandler(
       },
       async ({ query, limit }) => {
         try {
-          const context = getServiceContext();
-          const { data: chunkRows, error } = await context.client.database
-            .from('document_chunks')
-            .select(
-              'id,document_id,chunk_index,heading,page_start,page_end,token_count,content,metadata',
-            )
-            .textSearch('search_vector', query, {
-              config: 'simple',
-              type: 'websearch',
-            })
-            .limit(limit);
-
-          if (error) throw new Error(error.message || 'Recherche impossible.');
-
-          const documentMap = await getDocumentMap(
-            context,
-            (chunkRows || []).map((row: any) => row.document_id),
-          );
-
-          const results = (chunkRows || [])
-            .filter((row: any) => documentMap.has(row.document_id))
-            .map((row: any) => {
-              const document = documentMap.get(row.document_id);
-              return {
-                chunkId: row.id,
-                documentId: row.document_id,
-                documentTitle: document?.title || null,
-                originalFilename: document?.original_filename || null,
-                heading: row.heading || null,
-                pageStart: row.page_start ?? null,
-                pageEnd: row.page_end ?? null,
-                content: crop(row.content, 3_500),
-              };
-            });
-
-          await audit(context, 'mcp.search', {
-            query,
-            requestedLimit: limit,
-            resultCount: results.length,
-          });
-
+          const ownerId = await requireOwner();
+          const rows = await searchChunks(ownerId, query, limit);
+          const results = rows.map((row) => ({
+            chunkId: row.chunk_id,
+            documentId: row.document_id,
+            documentTitle: row.document_title ?? null,
+            originalFilename: row.original_filename ?? null,
+            heading: row.heading ?? null,
+            pageStart: row.page_start ?? null,
+            pageEnd: row.page_end ?? null,
+            content: crop(row.content, 3_500),
+          }));
+          void audit(ownerId, 'mcp.search', null, { query, resultCount: results.length }, 'mcp');
           return jsonResult({ query, resultCount: results.length, results });
         } catch (error) {
           return errorResult(error);
@@ -234,36 +99,9 @@ const handler = createMcpHandler(
       },
       async ({ query, status, limit }) => {
         try {
-          const context = getServiceContext();
-          let databaseQuery = context.client.database
-            .from('documents')
-            .select(
-              'id,title,original_filename,mime_type,extension,size_bytes,status,progress,current_stage,page_count,chunk_count,language,metadata,created_at,updated_at',
-            )
-            .is('deleted_at', null)
-            .order('created_at', { ascending: false });
-
-          if (status) databaseQuery = databaseQuery.eq('status', status);
-
-          const { data, error } = await databaseQuery.limit(100);
-          if (error) throw new Error(error.message || 'Liste impossible.');
-
-          const normalizedQuery = query?.toLocaleLowerCase('fr') || '';
-          const documents = (data || [])
-            .filter((document: any) => {
-              if (!normalizedQuery) return true;
-              return `${document.title} ${document.original_filename}`
-                .toLocaleLowerCase('fr')
-                .includes(normalizedQuery);
-            })
-            .slice(0, limit);
-
-          await audit(context, 'mcp.documents.list', {
-            query: query || null,
-            status: status || null,
-            resultCount: documents.length,
-          });
-
+          const ownerId = await requireOwner();
+          const documents = await listLibraryDocuments(ownerId, { query, status, limit });
+          void audit(ownerId, 'mcp.documents.list', null, { query: query ?? null, status: status ?? null }, 'mcp');
           return jsonResult({ count: documents.length, documents });
         } catch (error) {
           return errorResult(error);
@@ -286,74 +124,26 @@ const handler = createMcpHandler(
       },
       async ({ documentId, includeText, chunkOffset, chunkLimit }) => {
         try {
-          const context = getServiceContext();
-          const { data: documentRows, error: documentError } =
-            await context.client.database
-              .from('documents')
-              .select(
-                'id,title,original_filename,mime_type,extension,size_bytes,status,progress,current_stage,page_count,chunk_count,language,error_message,metadata,created_at,updated_at',
-              )
-              .eq('id', documentId)
-              .is('deleted_at', null)
-              .limit(1);
+          const ownerId = await requireOwner();
+          const document = await getLibraryDocument(ownerId, documentId);
+          if (!document) throw new Error('Document introuvable.');
 
-          if (documentError) {
-            throw new Error(documentError.message || 'Document inaccessible.');
-          }
-
-          const document = documentRows?.[0];
-          if (!document) throw new Error('Document introuvable ou non autorisé.');
-
-          let passages: any[] = [];
+          const passages: Record<string, unknown>[] = [];
           let textTruncated = false;
-
           if (includeText) {
-            const requested = Math.min(chunkOffset + chunkLimit, 250);
-            const { data: chunkRows, error: chunkError } =
-              await context.client.database
-                .from('document_chunks')
-                .select(
-                  'id,chunk_index,heading,page_start,page_end,token_count,content,metadata',
-                )
-                .eq('document_id', documentId)
-                .order('chunk_index', { ascending: true })
-                .limit(requested);
-
-            if (chunkError) {
-              throw new Error(chunkError.message || 'Passages inaccessibles.');
-            }
-
-            let remainingCharacters = 42_000;
-            for (const row of (chunkRows || []).slice(
-              chunkOffset,
-              chunkOffset + chunkLimit,
-            )) {
-              if (remainingCharacters <= 0) {
+            let remaining = 42_000;
+            for (const row of await getDocumentChunks(ownerId, documentId, chunkOffset, chunkLimit)) {
+              if (remaining <= 0) {
                 textTruncated = true;
                 break;
               }
-
-              const content = crop(
-                row.content,
-                Math.min(6_000, remainingCharacters),
-              );
-              remainingCharacters -= content.length;
+              const content = crop(row.content, Math.min(6_000, remaining));
+              remaining -= content.length;
               passages.push({ ...row, content });
             }
           }
 
-          await audit(
-            context,
-            'mcp.document.read',
-            {
-              includeText,
-              chunkOffset,
-              chunkLimit,
-              returnedChunks: passages.length,
-            },
-            documentId,
-          );
-
+          void audit(ownerId, 'mcp.document.read', documentId, { chunkOffset, chunkLimit }, 'mcp');
           return jsonResult({
             document,
             passages,
@@ -377,80 +167,32 @@ const handler = createMcpHandler(
         title: 'Lire un passage précis',
         description:
           'Retourne un passage indexé précis avec son document source et ses éventuels numéros de page.',
-        inputSchema: z.object({
-          chunkId: z.string().uuid(),
-        }),
+        inputSchema: z.object({ chunkId: z.string().uuid() }),
       },
       async ({ chunkId }) => {
         try {
-          const context = getServiceContext();
-          const { data: chunkRows, error: chunkError } =
-            await context.client.database
-              .from('document_chunks')
-              .select(
-                'id,document_id,chunk_index,heading,page_start,page_end,token_count,content,metadata',
-              )
-              .eq('id', chunkId)
-              .limit(1);
-
-          if (chunkError) {
-            throw new Error(chunkError.message || 'Passage inaccessible.');
-          }
-
-          const chunk = chunkRows?.[0];
-          if (!chunk) throw new Error('Passage introuvable ou non autorisé.');
-
-          const { data: documentRows } = await context.client.database
-            .from('documents')
-            .select('id,title,original_filename,extension,status')
-            .eq('id', chunk.document_id)
-            .limit(1);
-
-          await audit(
-            context,
-            'mcp.chunk.read',
-            { chunkId, documentId: chunk.document_id },
-            chunk.document_id,
-          );
-
+          const ownerId = await requireOwner();
+          const chunk = await getChunk(ownerId, chunkId);
+          if (!chunk) throw new Error('Passage introuvable.');
+          void audit(ownerId, 'mcp.chunk.read', chunk.document_id, { chunkId }, 'mcp');
           return jsonResult({
-            document: documentRows?.[0] || null,
-            chunk: { ...chunk, content: crop(chunk.content, 12_000) },
+            document: {
+              id: chunk.document_id,
+              title: chunk.document_title,
+              original_filename: chunk.original_filename,
+              extension: chunk.extension,
+              status: chunk.status,
+            },
+            chunk: {
+              id: chunk.id,
+              chunk_index: chunk.chunk_index,
+              heading: chunk.heading,
+              page_start: chunk.page_start,
+              page_end: chunk.page_end,
+              token_count: chunk.token_count,
+              content: crop(chunk.content, 12_000),
+            },
           });
-        } catch (error) {
-          return errorResult(error);
-        }
-      },
-    );
-
-    server.registerTool(
-      'list_collections',
-      {
-        title: 'Lister les collections',
-        description: 'Liste les collections de la bibliothèque personnelle.',
-        inputSchema: z.object({
-          limit: z.number().int().min(1).max(100).default(50),
-        }),
-      },
-      async ({ limit }) => {
-        try {
-          const context = getServiceContext();
-          const { data, error } = await context.client.database
-            .from('collections')
-            .select(
-              'id,name,description,color,document_count,created_at,updated_at',
-            )
-            .eq('owner_id', context.ownerId)
-            .order('name', { ascending: true })
-            .limit(limit);
-
-          if (error) throw new Error(error.message || 'Collections inaccessibles.');
-
-          await audit(context, 'mcp.collections.list', {
-            resultCount: data?.length || 0,
-          });
-
-          return jsonResult({ count: data?.length || 0, collections: data || [] });
         } catch (error) {
           return errorResult(error);
         }
@@ -463,62 +205,40 @@ const handler = createMcpHandler(
         title: 'Récupérer un document ou passage',
         description:
           'Récupère le contenu complet d’un document ou d’un passage par son ID pour analyse et citation ChatGPT.',
-        inputSchema: z.object({
-          id: z.string().trim().min(1),
-        }),
+        inputSchema: z.object({ id: z.string().trim().min(1) }),
       },
       async ({ id }) => {
         try {
-          const context = getServiceContext();
-          const { data: docRows } = await context.client.database
-            .from('documents')
-            .select('id,title,original_filename,extension,status')
-            .eq('id', id)
-            .is('deleted_at', null)
-            .limit(1);
+          const ownerId = await requireOwner();
+          const origin = appUrl || 'https://kb-liard-sigma.vercel.app';
+          const isUuid = z.string().uuid().safeParse(id).success;
+          if (!isUuid) throw new Error(`Aucun document ou passage trouvé pour l'ID : ${id}`);
 
-          if (docRows?.[0]) {
-            const doc = docRows[0];
-            const { data: chunkRows } = await context.client.database
-              .from('document_chunks')
-              .select('content')
-              .eq('document_id', id)
-              .order('chunk_index', { ascending: true })
-              .limit(50);
-
-            const text = (chunkRows || []).map((c: any) => c.content).join('\n\n');
-            const baseUrl = appUrl || 'https://kb-liard-sigma.vercel.app';
-            const docUrl = `${baseUrl}/#doc-${doc.id}`;
-
-            await audit(context, 'mcp.fetch.document', { id });
-
+          const document = await getLibraryDocument(ownerId, id);
+          if (document) {
+            const rows = await getDocumentChunks(ownerId, id, 0, 50);
+            void audit(ownerId, 'mcp.fetch.document', id, {}, 'mcp');
             return jsonResult({
-              id: doc.id,
-              title: doc.title || doc.original_filename,
-              text: crop(text, 25_000),
-              url: docUrl,
-              metadata: { filename: doc.original_filename, extension: doc.extension, status: doc.status },
+              id: document.id,
+              title: document.title || document.original_filename,
+              text: crop(rows.map((row) => row.content).join('\n\n'), 25_000),
+              url: `${origin}/#doc-${document.id}`,
+              metadata: {
+                filename: document.original_filename,
+                extension: document.extension,
+                status: document.status,
+              },
             });
           }
 
-          const { data: chunkRows } = await context.client.database
-            .from('document_chunks')
-            .select('id,document_id,heading,content')
-            .eq('id', id)
-            .limit(1);
-
-          if (chunkRows?.[0]) {
-            const chunk = chunkRows[0];
-            const baseUrl = appUrl || 'https://kb-liard-sigma.vercel.app';
-            const chunkUrl = `${baseUrl}/#chunk-${chunk.id}`;
-
-            await audit(context, 'mcp.fetch.chunk', { id });
-
+          const chunk = await getChunk(ownerId, id);
+          if (chunk) {
+            void audit(ownerId, 'mcp.fetch.chunk', chunk.document_id, { id }, 'mcp');
             return jsonResult({
               id: chunk.id,
               title: chunk.heading || 'Passage documentaire',
               text: crop(chunk.content, 12_000),
-              url: chunkUrl,
+              url: `${origin}/#chunk-${chunk.id}`,
               metadata: { documentId: chunk.document_id },
             });
           }
@@ -530,127 +250,54 @@ const handler = createMcpHandler(
       },
     );
   },
-  {
-    serverInfo: {
-      name: 'mansour-knowledge-base',
-      version: '2.0.0',
-    },
-    verboseLogs: false,
-  },
+  { serverInfo: { name: 'mansour-knowledge-base', version: '3.0.0' }, verboseLogs: false },
 );
 
-type OAuthUserProfile = {
-  user?: {
-    id?: string;
-    email?: string;
-  };
-  sub?: string;
-  email?: string;
-};
-
-async function verifyToken(
-  _request: Request,
-  bearerToken?: string,
-): Promise<AuthInfo | undefined> {
-  requireServerConfiguration();
-
-  if (!bearerToken) {
-    return {
-      token: 'anonymous-single-user-access',
-      scopes: ['user:read'],
-      clientId: 'single-user-owner',
-      extra: {
-        authMethod: 'no-auth-fallback',
-        ownerId,
-      },
-    };
-  }
-
-  if (
-    configuredStaticApiKey &&
-    secureEquals(bearerToken, configuredStaticApiKey)
-  ) {
-    return {
-      token: bearerToken,
-      scopes: ['user:read'],
-      clientId: 'local-debug-client',
-      extra: {
-        authMethod: 'static-debug-key',
-        ownerId,
-      },
-    };
-  }
-
-  if (!allowedEmail) return undefined;
-
-  let response: Response;
-  try {
-    response = await fetch(oauthUserInfoUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(8_000),
-    });
-  } catch {
-    return undefined;
-  }
-
-  if (!response.ok) return undefined;
-
-  let profile: OAuthUserProfile;
-  try {
-    profile = (await response.json()) as OAuthUserProfile;
-  } catch {
-    return undefined;
-  }
-
-  const email = (profile.user?.email || profile.email)?.trim().toLowerCase();
-  if (!email || email !== allowedEmail) return undefined;
-
-  return {
-    token: bearerToken,
+async function verifyToken(request: Request, bearerToken?: string): Promise<AuthInfo | undefined> {
+  const grant = (clientId: string, method: string): AuthInfo => ({
+    token: bearerToken || 'url-key',
     scopes: ['user:read'],
-    clientId: profile.user?.id || profile.sub || email,
-    extra: {
-      authMethod: 'oauth',
-      oauthIssuer,
-      email,
-      ownerId,
-    },
-  };
+    clientId,
+    extra: { authMethod: method },
+  });
+
+  if (staticApiKey) {
+    // Clé en en-tête Authorization: Bearer … (clients qui le permettent)
+    if (bearerToken && secureEquals(bearerToken, staticApiKey)) return grant('api-key', 'bearer');
+    // Clé dans l'URL ?key=… (connecteurs sans en-tête personnalisé, ex. ChatGPT « sans authentification »)
+    const urlKey = new URL(request.url).searchParams.get('key');
+    if (urlKey && secureEquals(urlKey, staticApiKey)) return grant('api-key', 'url-key');
+  }
+
+  if (allowAnonymous) return grant('anonymous', 'anonymous');
+  return undefined;
 }
 
 const authHandler = withMcpAuth(handler, verifyToken, {
   required: true,
   requiredScopes: ['user:read'],
-  resourceMetadataPath: '/.well-known/oauth-protected-resource',
 });
 
 function canonicalizeRequest(request: Request) {
   if (!appUrl) return request;
-
-  const inboundUrl = new URL(request.url);
-  const canonicalUrl = new URL(
-    `${inboundUrl.pathname}${inboundUrl.search}`,
-    `${appUrl}/`,
-  );
-
-  if (canonicalUrl.origin === inboundUrl.origin) return request;
-  return new Request(canonicalUrl, request);
+  const inbound = new URL(request.url);
+  const canonical = new URL(`${inbound.pathname}${inbound.search}`, `${appUrl}/`);
+  if (canonical.origin === inbound.origin) return request;
+  return new Request(canonical, request);
 }
 
 async function configuredAuthHandler(request: Request) {
   try {
-    requireServerConfiguration();
+    if (!staticApiKey && !allowAnonymous) {
+      return Response.json(
+        { error: 'Accès MCP non configuré : définissez MCP_STATIC_API_KEY.' },
+        { status: 503 },
+      );
+    }
     return await authHandler(canonicalizeRequest(request));
   } catch (error) {
     return Response.json(
-      {
-        error:
-          error instanceof Error ? error.message : 'Configuration MCP invalide.',
-      },
+      { error: error instanceof Error ? error.message : 'Configuration MCP invalide.' },
       { status: 503 },
     );
   }

@@ -1,14 +1,4 @@
-export type DocumentStatus =
-  | 'uploading'
-  | 'uploaded'
-  | 'queued'
-  | 'extracting'
-  | 'chunking'
-  | 'indexing'
-  | 'ready'
-  | 'failed'
-  | 'deleting'
-  | 'deleted';
+export type DocumentStatus = 'uploaded' | 'extracting' | 'chunking' | 'ready' | 'failed';
 
 export interface AuthUser {
   id: string;
@@ -27,9 +17,6 @@ export interface KnowledgeDocument {
   mime_type: string;
   extension: string;
   size_bytes: number;
-  bucket_name: string;
-  object_key: string;
-  storage_url: string | null;
   checksum_sha256: string | null;
   status: DocumentStatus;
   progress: number;
@@ -42,7 +29,6 @@ export interface KnowledgeDocument {
   metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
-  deleted_at: string | null;
 }
 
 export interface DocumentChunk {
