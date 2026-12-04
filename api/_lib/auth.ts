@@ -102,3 +102,8 @@ export async function getSessionUser(request: Request): Promise<SessionUser | nu
   if (!session?.user?.id || !session.user.email) return null;
   return { id: session.user.id, email: session.user.email, name: session.user.name ?? null };
 }
+
+/** Point d'entrée commun des routes Auth.js (csrf, session, callback/credentials, signout…). */
+export function authHandler(request: Request) {
+  return Auth(request, authConfig());
+}

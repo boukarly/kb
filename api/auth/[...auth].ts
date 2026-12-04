@@ -1,11 +1,6 @@
-import { Auth } from '@auth/core';
+import { authHandler } from '../_lib/auth.js';
 
-import { authConfig } from '../_lib/auth.js';
-
-// Auth.js gère /api/auth/csrf, /session, /callback/credentials, /signout…
-async function handler(request: Request) {
-  return Auth(request, authConfig());
-}
-
-export const GET = handler;
-export const POST = handler;
+// Chemins à un segment : /csrf, /session, /providers, /signout…
+// (Vercel ne route pas les chemins plus profonds vers ce fichier : voir callback/credentials.ts)
+export const GET = authHandler;
+export const POST = authHandler;
