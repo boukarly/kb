@@ -1,4 +1,4 @@
-import { upload } from '@vercel/blob/client';
+import { uploadPresigned } from '@vercel/blob/client';
 
 import type { AuthUser, KnowledgeDocument } from '../types';
 
@@ -105,7 +105,7 @@ export const documents = {
     }
     if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name} dépasse 10 Mo.`);
 
-    const blob = await upload(`${userId}/${crypto.randomUUID()}/${file.name}`, file, {
+    const blob = await uploadPresigned(`${userId}/${crypto.randomUUID()}/${file.name}`, file, {
       access: 'private',
       handleUploadUrl: '/api/blob-upload',
     });
