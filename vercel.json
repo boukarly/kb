@@ -8,8 +8,7 @@
     "api/mcp.ts": { "maxDuration": 60 },
     "api/documents.ts": { "maxDuration": 60, "memory": 1024 }
   },
-  "routes": [
-    { "handle": "filesystem" },
-    { "src": "/.*", "dest": "/index.html" }
+  "rewrites": [
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
