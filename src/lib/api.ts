@@ -120,3 +120,15 @@ export const documents = {
     return request(`/api/documents?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 };
+
+export const mcp = {
+  /** Lien MCP complet (clé incluse), ou null si non configuré. */
+  async link(): Promise<string | null> {
+    try {
+      return (await request<{ url: string }>('/api/mcp-link')).url;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
+};
